@@ -532,30 +532,39 @@ class FloatingService : Service() {
                 serverSocket = ServerSocket(9999)
                 while (!Thread.currentThread().isInterrupted) {
                     val client = serverSocket?.accept() ?: break
-                    try {
-                        val reader = BufferedReader(InputStreamReader(client.getInputStream()))
-                        var contentLength = 0
-                        var line: String?
-                        while (reader.readLine().also { line = it } != null && line!!.isNotEmpty()) {
-                            if (line!!.lowercase().startsWith("content-length:")) {
-                                contentLength = line!!.substring(15).trim().toInt()
+                    thread(isDaemon = true) {
+                        try {
+                            client.soTimeout = 1500
+                            val input = client.getInputStream()
+                            val headerBuf = StringBuilder()
+                            var prev = -1
+                            var cur: Int
+                            while (input.read().also { cur = it } != -1) {
+                                headerBuf.append(cur.toChar())
+                                if (headerBuf.length >= 4 && headerBuf.endsWith("\r\n\r\n")) break
+                                prev = cur
                             }
-                        }
-                        if (contentLength > 0) {
-                            val chars = CharArray(contentLength)
-                            var readTotal = 0
-                            while (readTotal < contentLength) {
-                                val r = reader.read(chars, readTotal, contentLength - readTotal)
-                                if (r == -1) break
-                                readTotal += r
+                            val headerStr = headerBuf.toString()
+                            val clMatch = Regex("content-length:\\s*(\\d+)", RegexOption.IGNORE_CASE).find(headerStr)
+                            val contentLength = clMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                            if (contentLength > 0) {
+                                val bodyBytes = ByteArray(contentLength)
+                                var readTotal = 0
+                                while (readTotal < contentLength) {
+                                    val r = input.read(bodyBytes, readTotal, contentLength - readTotal)
+                                    if (r == -1) break
+                                    readTotal += r
+                                }
+                                val json = JSONObject(String(bodyBytes, 0, readTotal, Charsets.UTF_8))
+                                mainHandler.post { onNewAlert(json) }
                             }
-                            val json = JSONObject(String(chars, 0, readTotal))
-                            mainHandler.post { onNewAlert(json) }
+                            val resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".toByteArray()
+                            client.getOutputStream().write(resp)
+                            client.getOutputStream().flush()
+                        } catch (_: Exception) {
+                        } finally {
+                            try { client.close() } catch (_: Exception) {}
                         }
-                        client.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".toByteArray())
-                        client.close()
-                    } catch (_: Exception) {
-                        try { client.close() } catch (_: Exception) {}
                     }
                 }
             } catch (_: Exception) {}
