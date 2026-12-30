@@ -1,10 +1,13 @@
 package com.example.snipers
 
 import android.app.*
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.PixelFormat
-import android.media.RingtoneManager
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.net.Uri
 import android.os.*
 import android.view.*
@@ -18,7 +21,9 @@ import coil.load
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.net.HttpURLConnection
 import java.net.ServerSocket
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.*
 import kotlin.concurrent.thread
@@ -70,6 +75,8 @@ class MessagesAdapter(
 
 class FloatingService : Service() {
 
+    private val ntfyTopicUrl = "https://ntfy.sh/saif_sniper_9999/json"
+
     private lateinit var windowManager: WindowManager
     private lateinit var bubbleView: View
     private lateinit var toastStackView: LinearLayout
@@ -89,6 +96,15 @@ class FloatingService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var serverSocket: ServerSocket? = null
     private val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+    private var toneGen: ToneGenerator? = null
+
+    private val homeKeyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_CLOSE_SYSTEM_DIALOGS && isChatOpen) {
+                closeChat()
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -96,13 +112,23 @@ class FloatingService : Service() {
         super.onCreate()
         startForegroundNotification()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        try {
+            toneGen = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 45)
+        } catch (_: Exception) {}
+
+        val filter = IntentFilter(Intent.ACTION_CLOSE_SYSTEM_DIALOGS)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(homeKeyReceiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            registerReceiver(homeKeyReceiver, filter)
+        }
 
         val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         else
             WindowManager.LayoutParams.TYPE_PHONE
 
-        // 1. Bubble View (slightly smaller)
+        // 1. Bubble View
         bubbleView = LayoutInflater.from(this).inflate(R.layout.bubble_layout, null)
         badgeView = bubbleView.findViewById(R.id.bubble_badge)
         bubbleParams = WindowManager.LayoutParams(
@@ -119,7 +145,7 @@ class FloatingService : Service() {
         setupBubbleTouch()
         windowManager.addView(bubbleView, bubbleParams)
 
-        // 2. Stacked Toast Container (supports up to 5 simultaneous alerts)
+        // 2. Stacked Toast Container
         toastStackView = LayoutInflater.from(this).inflate(R.layout.alert_stack_layout, null) as LinearLayout
         toastParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -131,7 +157,7 @@ class FloatingService : Service() {
             gravity = Gravity.TOP or Gravity.START
         }
 
-        // 3. Chat Window (supports Back button)
+        // 3. Chat Window (closes on Back, Home, or tap outside)
         chatView = LayoutInflater.from(this).inflate(R.layout.chat_window_layout, null)
         chatParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -145,6 +171,14 @@ class FloatingService : Service() {
         chatView.isFocusableInTouchMode = true
         chatView.setOnKeyListener { _, keyCode, event ->
             if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                closeChat()
+                true
+            } else {
+                false
+            }
+        }
+        chatView.setOnTouchListener { _, event ->
+            if (event.action == MotionEvent.ACTION_OUTSIDE && isChatOpen) {
                 closeChat()
                 true
             } else {
@@ -172,6 +206,7 @@ class FloatingService : Service() {
         }
 
         startLocalServer()
+        startCloudListener()
     }
 
     private fun setupBubbleTouch() {
@@ -260,24 +295,21 @@ class FloatingService : Service() {
         }
     }
 
-    private fun vibrateAndChime(playSound: Boolean) {
+    // صوت تكة خفيفة ومريحة (شبه تكة تليجرام جوه الشات) + هزة خفيفة
+    private fun playTickAndVibrate() {
         try {
             val v = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                v.vibrate(VibrationEffect.createOneShot(35, VibrationEffect.DEFAULT_AMPLITUDE))
+                v.vibrate(VibrationEffect.createOneShot(25, 80))
             } else {
                 @Suppress("DEPRECATION")
-                v.vibrate(35)
+                v.vibrate(25)
             }
         } catch (_: Exception) {}
 
-        if (playSound) {
-            try {
-                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                val r = RingtoneManager.getRingtone(applicationContext, uri)
-                r?.play()
-            } catch (_: Exception) {}
-        }
+        try {
+            toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP2, 35)
+        } catch (_: Exception) {}
     }
 
     private fun onNewAlert(json: JSONObject) {
@@ -295,14 +327,13 @@ class FloatingService : Service() {
         adapter.notifyItemInserted(0)
         emptyHint.visibility = View.GONE
 
+        playTickAndVibrate()
+
         if (isChatOpen) {
-            // Auto scroll to newest & gentle vibrate without toast
             recyclerView.scrollToPosition(0)
-            vibrateAndChime(playSound = false)
         } else {
             unreadCount++
             updateBadge()
-            vibrateAndChime(playSound = true)
             pushStackedToast(msg)
         }
     }
@@ -328,25 +359,73 @@ class FloatingService : Service() {
         }
 
         val removeCard = {
-            toastStackView.removeView(card)
+            if (card.parent != null) {
+                toastStackView.removeView(card)
+            }
             if (toastStackView.childCount == 0 && toastStackView.parent != null) {
                 windowManager.removeView(toastStackView)
             }
         }
 
-        card.findViewById<TextView>(R.id.toast_close).setOnClickListener { removeCard() }
-        card.setOnClickListener {
+        val markRead = {
             if (!msg.read) {
                 msg.read = true
                 unreadCount = (unreadCount - 1).coerceAtLeast(0)
                 updateBadge()
             }
-            openUrl(msg.url)
+        }
+
+        card.findViewById<TextView>(R.id.toast_close).setOnClickListener {
+            markRead()
             removeCard()
         }
 
-        // Keep up to 5 visible stacked cards at once
-        if (toastStackView.childCount >= 5) {
+        // Swipe (horizontal or vertical) to dismiss, or tap to open
+        var downX = 0f
+        var downY = 0f
+        var isSwiping = false
+        val dismissThreshold = 75 * resources.displayMetrics.density
+
+        card.setOnTouchListener { v, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    isSwiping = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    if (abs(dx) > 12 || abs(dy) > 12) {
+                        isSwiping = true
+                        v.translationX = dx
+                        v.translationY = dy
+                        v.alpha = (1f - (maxOf(abs(dx), abs(dy)) / (dismissThreshold * 2f))).coerceIn(0.2f, 1f)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    if (isSwiping && (abs(dx) > dismissThreshold || abs(dy) > dismissThreshold)) {
+                        markRead()
+                        removeCard()
+                    } else if (!isSwiping) {
+                        markRead()
+                        openUrl(msg.url)
+                        removeCard()
+                    } else {
+                        v.animate().translationX(0f).translationY(0f).alpha(1f).setDuration(120).start()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        // Persistent stacking (no auto-dismiss!)
+        if (toastStackView.childCount >= 6) {
             toastStackView.removeViewAt(toastStackView.childCount - 1)
         }
         toastStackView.addView(card, 0)
@@ -357,9 +436,6 @@ class FloatingService : Service() {
         } else {
             windowManager.updateViewLayout(toastStackView, toastParams)
         }
-
-        // Each card stays for 2 seconds independently
-        mainHandler.postDelayed({ removeCard() }, 2000)
     }
 
     private fun clearToastStack() {
@@ -409,6 +485,34 @@ class FloatingService : Service() {
         }
     }
 
+    private fun startCloudListener() {
+        thread(isDaemon = true) {
+            while (!Thread.currentThread().isInterrupted) {
+                try {
+                    val conn = URL(ntfyTopicUrl).openConnection() as HttpURLConnection
+                    conn.connectTimeout = 10000
+                    conn.readTimeout = 0
+                    val reader = BufferedReader(InputStreamReader(conn.inputStream))
+                    var line: String?
+                    while (reader.readLine().also { line = it } != null) {
+                        if (line!!.isBlank()) continue
+                        val outer = JSONObject(line!!)
+                        if (outer.optString("event") == "message") {
+                            val msgStr = outer.optString("message", "")
+                            if (msgStr.startsWith("{")) {
+                                val payload = JSONObject(msgStr)
+                                mainHandler.post { onNewAlert(payload) }
+                            }
+                        }
+                    }
+                    conn.disconnect()
+                } catch (_: Exception) {
+                    Thread.sleep(3000)
+                }
+            }
+        }
+    }
+
     private fun startForegroundNotification() {
         val channelId = "sniper_bubble_channel"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -416,14 +520,16 @@ class FloatingService : Service() {
             getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
         }
         val notif = NotificationCompat.Builder(this, channelId)
-            .setContentTitle("Sniper Bubble v3 Ready")
-            .setContentText("Listening on 127.0.0.1:9999")
+            .setContentTitle("Sniper Bubble v5 (Local + Colab)")
+            .setContentText("Persistent alerts • Swipe to dismiss")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .build()
         startForeground(1, notif)
     }
 
     override fun onDestroy() {
+        try { unregisterReceiver(homeKeyReceiver) } catch (_: Exception) {}
+        toneGen?.release()
         serverSocket?.close()
         if (bubbleView.parent != null) windowManager.removeView(bubbleView)
         clearToastStack()
