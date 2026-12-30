@@ -1,12 +1,15 @@
 package com.example.snipers
 
 import android.app.*
+import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
+import android.media.RingtoneManager
 import android.net.Uri
 import android.os.*
 import android.view.*
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -22,11 +25,13 @@ import kotlin.concurrent.thread
 import kotlin.math.abs
 
 data class AlertMessage(
+    val id: String,
     val price: String,
     val title: String,
     val url: String,
     val imageUrl: String,
-    val time: String
+    val time: String,
+    var read: Boolean = false
 )
 
 class MessagesAdapter(
@@ -67,8 +72,9 @@ class FloatingService : Service() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var bubbleView: View
-    private lateinit var toastView: View
+    private lateinit var toastStackView: LinearLayout
     private lateinit var chatView: View
+    private lateinit var recyclerView: RecyclerView
     private lateinit var bubbleParams: WindowManager.LayoutParams
     private lateinit var toastParams: WindowManager.LayoutParams
     private lateinit var chatParams: WindowManager.LayoutParams
@@ -79,11 +85,9 @@ class FloatingService : Service() {
     private val messages = mutableListOf<AlertMessage>()
     private var unreadCount = 0
     private var isChatOpen = false
-    private var currentToastUrl = ""
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var serverSocket: ServerSocket? = null
-    private var hideToastRunnable: Runnable? = null
     private val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -98,7 +102,7 @@ class FloatingService : Service() {
         else
             WindowManager.LayoutParams.TYPE_PHONE
 
-        // 1. Bubble View
+        // 1. Bubble View (slightly smaller)
         bubbleView = LayoutInflater.from(this).inflate(R.layout.bubble_layout, null)
         badgeView = bubbleView.findViewById(R.id.bubble_badge)
         bubbleParams = WindowManager.LayoutParams(
@@ -115,8 +119,8 @@ class FloatingService : Service() {
         setupBubbleTouch()
         windowManager.addView(bubbleView, bubbleParams)
 
-        // 2. Mini Toast Card (pops right next to bubble)
-        toastView = LayoutInflater.from(this).inflate(R.layout.alert_card_layout, null)
+        // 2. Stacked Toast Container (supports up to 5 simultaneous alerts)
+        toastStackView = LayoutInflater.from(this).inflate(R.layout.alert_stack_layout, null) as LinearLayout
         toastParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -126,32 +130,43 @@ class FloatingService : Service() {
         ).apply {
             gravity = Gravity.TOP or Gravity.START
         }
-        toastView.findViewById<TextView>(R.id.toast_close).setOnClickListener { hideToast() }
-        toastView.setOnClickListener {
-            openUrl(currentToastUrl)
-            hideToast()
-        }
 
-        // 3. Full Chat Window
+        // 3. Chat Window (supports Back button)
         chatView = LayoutInflater.from(this).inflate(R.layout.chat_window_layout, null)
         chatParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             layoutType,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.CENTER
         }
+        chatView.isFocusableInTouchMode = true
+        chatView.setOnKeyListener { _, keyCode, event ->
+            if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                closeChat()
+                true
+            } else {
+                false
+            }
+        }
+
         emptyHint = chatView.findViewById(R.id.empty_hint)
-        val rv = chatView.findViewById<RecyclerView>(R.id.chat_recycler)
-        adapter = MessagesAdapter(messages) { msg -> openUrl(msg.url) }
-        rv.layoutManager = LinearLayoutManager(this)
-        rv.adapter = adapter
+        recyclerView = chatView.findViewById(R.id.chat_recycler)
+        adapter = MessagesAdapter(messages) { msg ->
+            msg.read = true
+            openUrl(msg.url)
+            closeChat()
+        }
+        recyclerView.layoutManager = LinearLayoutManager(this)
+        recyclerView.adapter = adapter
 
         chatView.findViewById<TextView>(R.id.btn_minimize).setOnClickListener { closeChat() }
         chatView.findViewById<TextView>(R.id.btn_clear).setOnClickListener {
             messages.clear()
+            unreadCount = 0
+            updateBadge()
             adapter.notifyDataSetChanged()
             emptyHint.visibility = View.VISIBLE
         }
@@ -183,7 +198,7 @@ class FloatingService : Service() {
                     bubbleParams.x = initX + dx
                     bubbleParams.y = initY + dy
                     windowManager.updateViewLayout(bubbleView, bubbleParams)
-                    if (toastView.parent != null) updateToastPosition()
+                    if (toastStackView.parent != null) updateToastPosition()
                     true
                 }
                 MotionEvent.ACTION_UP -> {
@@ -200,14 +215,19 @@ class FloatingService : Service() {
     }
 
     private fun openChat() {
-        hideToast()
+        clearToastStack()
         unreadCount = 0
+        messages.forEach { it.read = true }
         updateBadge()
         emptyHint.visibility = if (messages.isEmpty()) View.VISIBLE else View.GONE
         if (chatView.parent == null) {
             windowManager.addView(chatView, chatParams)
         }
+        chatView.requestFocus()
         isChatOpen = true
+        if (messages.isNotEmpty()) {
+            recyclerView.post { recyclerView.scrollToPosition(0) }
+        }
     }
 
     private fun closeChat() {
@@ -231,40 +251,75 @@ class FloatingService : Service() {
         val toastW = (260 * resources.displayMetrics.density).toInt()
         toastParams.y = bubbleParams.y
         toastParams.x = if (bubbleParams.x < screenW / 2) {
-            bubbleParams.x + (64 * resources.displayMetrics.density).toInt()
+            bubbleParams.x + (56 * resources.displayMetrics.density).toInt()
         } else {
             (bubbleParams.x - toastW).coerceAtLeast(10)
         }
-        if (toastView.parent != null) {
-            windowManager.updateViewLayout(toastView, toastParams)
+        if (toastStackView.parent != null) {
+            windowManager.updateViewLayout(toastStackView, toastParams)
+        }
+    }
+
+    private fun vibrateAndChime(playSound: Boolean) {
+        try {
+            val v = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                v.vibrate(VibrationEffect.createOneShot(35, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                @Suppress("DEPRECATION")
+                v.vibrate(35)
+            }
+        } catch (_: Exception) {}
+
+        if (playSound) {
+            try {
+                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                val r = RingtoneManager.getRingtone(applicationContext, uri)
+                r?.play()
+            } catch (_: Exception) {}
         }
     }
 
     private fun onNewAlert(json: JSONObject) {
         val msg = AlertMessage(
+            id = UUID.randomUUID().toString(),
             price = json.optString("price", ""),
             title = json.optString("title", ""),
             url = json.optString("url", ""),
             imageUrl = json.optString("image_url", ""),
-            time = timeFmt.format(Date())
+            time = timeFmt.format(Date()),
+            read = isChatOpen
         )
         messages.add(0, msg)
         if (messages.size > 100) messages.removeAt(messages.size - 1)
         adapter.notifyItemInserted(0)
         emptyHint.visibility = View.GONE
 
-        if (!isChatOpen) {
+        if (isChatOpen) {
+            // Auto scroll to newest & gentle vibrate without toast
+            recyclerView.scrollToPosition(0)
+            vibrateAndChime(playSound = false)
+        } else {
             unreadCount++
             updateBadge()
-            showToastNextToBubble(msg)
+            vibrateAndChime(playSound = true)
+            pushStackedToast(msg)
         }
     }
 
-    private fun showToastNextToBubble(msg: AlertMessage) {
-        currentToastUrl = msg.url
-        toastView.findViewById<TextView>(R.id.toast_price).text = msg.price
-        toastView.findViewById<TextView>(R.id.toast_title).text = msg.title
-        val img = toastView.findViewById<ImageView>(R.id.toast_image)
+    private fun pushStackedToast(msg: AlertMessage) {
+        val card = LayoutInflater.from(this).inflate(R.layout.alert_card_layout, toastStackView, false)
+        val lp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            bottomMargin = (5 * resources.displayMetrics.density).toInt()
+        }
+        card.layoutParams = lp
+
+        card.findViewById<TextView>(R.id.toast_price).text = msg.price
+        card.findViewById<TextView>(R.id.toast_title).text = msg.title
+        val img = card.findViewById<ImageView>(R.id.toast_image)
         if (msg.imageUrl.isNotEmpty()) {
             img.visibility = View.VISIBLE
             img.load(msg.imageUrl) { crossfade(false) }
@@ -272,21 +327,45 @@ class FloatingService : Service() {
             img.visibility = View.GONE
         }
 
-        updateToastPosition()
-        if (toastView.parent == null) {
-            windowManager.addView(toastView, toastParams)
-        } else {
-            windowManager.updateViewLayout(toastView, toastParams)
+        val removeCard = {
+            toastStackView.removeView(card)
+            if (toastStackView.childCount == 0 && toastStackView.parent != null) {
+                windowManager.removeView(toastStackView)
+            }
         }
 
-        hideToastRunnable?.let { mainHandler.removeCallbacks(it) }
-        hideToastRunnable = Runnable { hideToast() }
-        mainHandler.postDelayed(hideToastRunnable!!, 6500)
+        card.findViewById<TextView>(R.id.toast_close).setOnClickListener { removeCard() }
+        card.setOnClickListener {
+            if (!msg.read) {
+                msg.read = true
+                unreadCount = (unreadCount - 1).coerceAtLeast(0)
+                updateBadge()
+            }
+            openUrl(msg.url)
+            removeCard()
+        }
+
+        // Keep up to 5 visible stacked cards at once
+        if (toastStackView.childCount >= 5) {
+            toastStackView.removeViewAt(toastStackView.childCount - 1)
+        }
+        toastStackView.addView(card, 0)
+
+        updateToastPosition()
+        if (toastStackView.parent == null) {
+            windowManager.addView(toastStackView, toastParams)
+        } else {
+            windowManager.updateViewLayout(toastStackView, toastParams)
+        }
+
+        // Each card stays for 2 seconds independently
+        mainHandler.postDelayed({ removeCard() }, 2000)
     }
 
-    private fun hideToast() {
-        if (toastView.parent != null) {
-            windowManager.removeView(toastView)
+    private fun clearToastStack() {
+        toastStackView.removeAllViews()
+        if (toastStackView.parent != null) {
+            windowManager.removeView(toastStackView)
         }
     }
 
@@ -337,7 +416,7 @@ class FloatingService : Service() {
             getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
         }
         val notif = NotificationCompat.Builder(this, channelId)
-            .setContentTitle("Sniper Bubble v2 Ready")
+            .setContentTitle("Sniper Bubble v3 Ready")
             .setContentText("Listening on 127.0.0.1:9999")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .build()
@@ -347,7 +426,7 @@ class FloatingService : Service() {
     override fun onDestroy() {
         serverSocket?.close()
         if (bubbleView.parent != null) windowManager.removeView(bubbleView)
-        hideToast()
+        clearToastStack()
         closeChat()
         super.onDestroy()
     }
