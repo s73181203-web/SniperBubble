@@ -6,8 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.PixelFormat
-import android.media.AudioManager
-import android.media.ToneGenerator
+import android.media.RingtoneManager
 import android.net.Uri
 import android.os.*
 import android.view.*
@@ -99,7 +98,6 @@ class FloatingService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var serverSocket: ServerSocket? = null
     private val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
-    private var toneGen: ToneGenerator? = null
 
     private val homeKeyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -115,11 +113,6 @@ class FloatingService : Service() {
         super.onCreate()
         startForegroundNotification()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-
-        // صوت إشعار جديد أعلى وأوضح (TONE_PROP_ACK) على قناة الميديا عشان يكون مسموع دايماً
-        try {
-            toneGen = ToneGenerator(AudioManager.STREAM_MUSIC, 95)
-        } catch (_: Exception) {}
 
         val filter = IntentFilter(Intent.ACTION_CLOSE_SYSTEM_DIALOGS)
         try {
@@ -379,7 +372,9 @@ class FloatingService : Service() {
         } catch (_: Exception) {}
 
         try {
-            toneGen?.startTone(ToneGenerator.TONE_PROP_ACK, 140)
+            val notificationUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val ringtone = RingtoneManager.getRingtone(applicationContext, notificationUri)
+            ringtone?.play()
         } catch (_: Exception) {}
     }
 
@@ -615,7 +610,6 @@ class FloatingService : Service() {
 
     override fun onDestroy() {
         try { unregisterReceiver(homeKeyReceiver) } catch (_: Exception) {}
-        toneGen?.release()
         try { serverSocket?.close() } catch (_: Exception) {}
         safeRemoveView(bubbleView)
         clearToastStack()
